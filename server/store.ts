@@ -6,18 +6,18 @@ import type { Response } from 'express';
 import type {
   ChatMessage,
   ChatSession,
-  DocxAttachment,
+  SlideAttachment,
   WorkspaceSnapshot,
 } from '../src/types/vod.ts';
-import { createDocxFromSpec } from './docxEngine.ts';
-import { isValidEntityId, sanitizeDocxFilename } from './docxUtils.ts';
+import { createPptxFromSpec, repackPptxBuffer } from './pptxEngine.ts';
+import { isValidEntityId, sanitizePptxFilename } from './pptxUtils.ts';
 
 export function resolveWritableDataDir(preferredOverride?: string): string {
   const candidates = [
     preferredOverride,
     process.env.VOD_DATA_DIR,
     path.resolve(process.cwd(), 'data'),
-    path.resolve(os.tmpdir(), 'vod-word-data'),
+    path.resolve(os.tmpdir(), 'vod-slide-data'),
   ].filter((v): v is string => Boolean(v && v.trim()));
 
   for (const dir of candidates) {
@@ -29,19 +29,21 @@ export function resolveWritableDataDir(preferredOverride?: string): string {
       // Try next writable location
     }
   }
-  return path.resolve(os.tmpdir(), 'vod-word-data');
+  return path.resolve(os.tmpdir(), 'vod-slide-data');
 }
 
 interface PersistedIndex {
-  version: 2;
+  version: 3;
+  engine: 'pptx';
+  ooxmlSanitized?: boolean;
   sessions: ChatSession[];
-  files: DocxAttachment[];
+  files: SlideAttachment[];
 }
 
 interface LegacyWorkspace {
   sessions?: ChatSession[];
   messages?: ChatMessage[];
-  files?: DocxAttachment[];
+  files?: SlideAttachment[];
 }
 
 async function atomicWriteText(targetPath: string, content: string): Promise<void> {
@@ -58,7 +60,7 @@ export class WorkspaceStore {
   private readonly legacyStatePath: string;
 
   private sessions: ChatSession[] = [];
-  private files: DocxAttachment[] = [];
+  private files: SlideAttachment[] = [];
   private messagesBySession = new Map<string, ChatMessage[]>();
 
   private sseClients = new Set<Response>();
@@ -93,7 +95,7 @@ export class WorkspaceStore {
     if (!isValidEntityId(fileId)) {
       throw new Error('Invalid file identifier.');
     }
-    const resolved = path.resolve(this.filesDir, `${fileId}.docx`);
+    const resolved = path.resolve(this.filesDir, `${fileId}.pptx`);
     if (!resolved.startsWith(this.filesDir + path.sep)) {
       throw new Error('Path traversal rejected.');
     }
@@ -118,15 +120,38 @@ export class WorkspaceStore {
     if (fs.existsSync(this.indexPath)) {
       try {
         const raw = await fs.promises.readFile(this.indexPath, 'utf8');
-        const parsed = JSON.parse(raw) as Partial<PersistedIndex>;
-        this.sessions = Array.isArray(parsed.sessions) ? parsed.sessions : [];
-        this.files = Array.isArray(parsed.files) ? parsed.files : [];
+        const parsed = JSON.parse(raw) as Partial<PersistedIndex> & { version?: number };
+        if (parsed.version === 3 && parsed.engine === 'pptx') {
+          this.sessions = Array.isArray(parsed.sessions) ? parsed.sessions : [];
+          this.files = Array.isArray(parsed.files) ? parsed.files : [];
+
+          if (!parsed.ooxmlSanitized && this.files.length > 0) {
+            for (const fileMeta of this.files) {
+              try {
+                const targetPath = this.resolveSafeFilePath(fileMeta.id);
+                if (!fs.existsSync(targetPath)) continue;
+                const rawBuf = await fs.promises.readFile(targetPath);
+                if (rawBuf.length < 22 || rawBuf[0] !== 0x50 || rawBuf[1] !== 0x4b) continue;
+                const cleanBuf = await repackPptxBuffer(rawBuf);
+                await fs.promises.writeFile(targetPath, cleanBuf);
+                fileMeta.sizeBytes = cleanBuf.length;
+              } catch {
+                // Skip non-standard or test fixture files cleanly
+              }
+            }
+            this.indexDirty = true;
+            await this.flush();
+          }
+        } else {
+          // Reset pre-PPTX (v2 Word) workspace seed cleanly so Vod Slide starts with valid .pptx decks
+          this.sessions = [];
+          this.files = [];
+        }
       } catch {
         this.sessions = [];
         this.files = [];
       }
     } else if (fs.existsSync(this.legacyStatePath)) {
-      // Seamless migration from monolithic workspace.json -> partitioned index.json + sessions/<id>.json
       try {
         const raw = await fs.promises.readFile(this.legacyStatePath, 'utf8');
         const legacy = JSON.parse(raw) as LegacyWorkspace;
@@ -189,7 +214,9 @@ export class WorkspaceStore {
       if (this.indexDirty) {
         this.indexDirty = false;
         const payload: PersistedIndex = {
-          version: 2,
+          version: 3,
+          engine: 'pptx',
+          ooxmlSanitized: true,
           sessions: this.sessions,
           files: this.files,
         };
@@ -260,80 +287,131 @@ export class WorkspaceStore {
     const yesterdayIso = new Date(Date.now() - 1000 * 60 * 60 * 26).toISOString();
     const earlierIso = new Date(Date.now() - 1000 * 60 * 60 * 96).toISOString();
 
-    const sessionId = 'session_q4_ops';
-    const fileId1 = 'file_q4_ops_brief';
-    const fileId2 = 'file_vendor_msa';
-    const fileId3 = 'file_onboarding_sop';
+    const sessionId = 'session_q4_deck';
+    const fileId1 = 'file_q4_ops_deck';
+    const fileId2 = 'file_launch_keynote';
+    const fileId3 = 'file_incident_deck';
 
-    const doc1 = await createDocxFromSpec({
-      filename: 'Q4_Operations_Review.docx',
+    const deck1 = await createPptxFromSpec({
+      filename: 'Q4_Operations_Review.pptx',
       title: 'Q4 Operations & Budget Review',
       subtitle: 'Executive Briefing · Operations Leadership',
-      headerText: 'Confidential Internal Brief',
-      includePageNumbers: true,
-      blocks: [
+      themePreset: 'solar_amber',
+      slides: [
         {
-          type: 'callout',
-          calloutTitle: 'Executive Summary',
-          text: 'Q4 regional fulfillment velocity improved by 14.2% while unit handling cost declined by $1.85 per order. Two vendor SLA renewals require legal redline sign-off before November 30.',
-        },
-        { type: 'heading1', text: '1. Operational Performance Overview' },
-        {
-          type: 'paragraph',
-          text: 'Across the third and fourth quarter transition, weekly reporting from three regional hubs was consolidated into a single standardized executive brief. On-time dispatch averaged 97.8%, exceeding our quarterly target of 96.0%.',
+          layout: 'cover',
+          eyebrow: 'Executive Deck',
+          title: 'Q4 Operations & Budget Review',
+          subtitle: 'Fulfillment throughput, unit economics, and priority roadmap',
+          notes: 'Welcome leadership. This deck covers Q4 operational gains and December staffing readiness.',
         },
         {
-          type: 'table',
+          layout: 'stats',
+          eyebrow: 'Executive Summary',
+          title: 'Headline Operational Gains',
+          subtitle: 'Regional consolidation drove double-digit velocity and cost improvements',
+          stats: [
+            { value: '+14.2%', label: 'Fulfillment Velocity', delta: 'Across 3 regional hubs' },
+            { value: '97.8%', label: 'On-Time Dispatch', delta: '+1.8 pts vs 96.0% target' },
+            { value: '$1.85', label: 'Unit Cost Reduction', delta: 'Savings per shipped order' },
+          ],
+          calloutText:
+            'Two vendor SLA renewals require commercial sign-off before November 30 to lock in Q1 peak capacity.',
+          notes: 'Emphasize that on-time dispatch beat target in all three hubs.',
+        },
+        {
+          layout: 'chart',
+          eyebrow: 'Hub Velocity',
+          title: 'Regional On-Time Dispatch Performance',
+          subtitle: 'Q3 baseline compared against Q4 actuals across hubs',
+          chartType: 'col',
+          chartTitle: 'On-Time Dispatch (%)',
+          chartCategories: ['West Hub', 'Central Hub', 'East Hub'],
+          chartSeries: [
+            { name: 'Q3 Baseline', values: [94.8, 95.3, 96.1] },
+            { name: 'Q4 Actual', values: [97.4, 97.9, 98.2] },
+          ],
+          calloutTitle: 'Key Drivers',
+          bullets: [
+            'Automated carrier routing cut dock dwell time by 22%',
+            'East Hub achieved 98.2% peak SLA adherence',
+            'Central Hub turnaround dropped from 6.0 to 3.4 days',
+          ],
+          notes: 'Point out the consistent lift in every region.',
+        },
+        {
+          layout: 'table',
+          eyebrow: 'KPI Scorecard',
+          title: 'Department Variance Summary',
           headers: ['Department', 'Q3 Baseline', 'Q4 Target', 'Q4 Actual', 'Variance'],
           rows: [
             ['Fulfillment Ops', '95.4%', '96.0%', '97.8%', '+1.8%'],
             ['Procurement', '$412,000', '$395,000', '$384,500', '-$10,500'],
             ['Enterprise Support', '4.2 hrs', '3.5 hrs', '3.1 hrs', '-0.4 hrs'],
-            ['Contract Turnaround', '6.0 days', '4.0 days', '3.4 days', '-0.6 days'],
+            ['Contract Cycle', '6.0 days', '4.0 days', '3.4 days', '-0.6 days'],
           ],
+          calloutTitle: 'Budget Note',
+          calloutText:
+            'Procurement closed $10.5k under budget while shortening vendor contract cycle times by 43%.',
+          notes: 'Walk through each department row briefly before moving to next steps.',
         },
-        { type: 'heading1', text: '2. Priority Action Items' },
         {
-          type: 'bullet_list',
-          items: [
-            '**Vendor MSA Redline**: Finalize Section 8 indemnity cap before November 28.',
-            '**Regional Staffing Plan**: Circulate updated shift roster for peak December volume.',
-            '**Board Packet Assembly**: Consolidate appendix metrics into the final distribution.',
+          layout: 'closing',
+          title: 'Priority Next Steps',
+          subtitle: 'Immediate actions before peak December volume',
+          bullets: [
+            'Finalize Vendor MSA indemnity cap before November 28',
+            'Circulate peak December regional shift roster to hub leads',
+            'Distribute final Q4 board appendix metrics packet',
+          ],
+          notes: 'Confirm owners and deadlines with VPs before closing.',
+        },
+      ],
+    });
+    fs.writeFileSync(this.resolveSafeFilePath(fileId1), deck1.buffer);
+
+    const deck2 = await createPptxFromSpec({
+      filename: 'Product_Launch_Keynote.pptx',
+      title: 'Q1 Product Launch Keynote',
+      subtitle: 'Go-To-Market & Release Timeline',
+      themePreset: 'midnight_executive',
+      slides: [
+        {
+          layout: 'cover',
+          eyebrow: 'Product Keynote',
+          title: 'Q1 Platform Launch',
+          subtitle: 'Positioning, rollout milestones, and enterprise enablement',
+        },
+        {
+          layout: 'timeline',
+          eyebrow: 'Rollout Plan',
+          title: 'Three-Phase Launch Schedule',
+          timeline: [
+            { step: 'P1', title: 'Design Preview', detail: 'Early access with 15 design partners and telemetry audit.' },
+            { step: 'P2', title: 'Public Beta', detail: 'Self-serve onboarding, migration guide, and SLA monitoring.' },
+            { step: 'P3', title: 'General Release', detail: 'Global availability, press announcement, and sales kickoff.' },
           ],
         },
       ],
     });
-    fs.writeFileSync(this.resolveSafeFilePath(fileId1), doc1.buffer);
+    fs.writeFileSync(this.resolveSafeFilePath(fileId2), deck2.buffer);
 
-    const doc2 = await createDocxFromSpec({
-      filename: 'Vendor_MSA_Draft.docx',
-      title: 'Master Services Agreement',
-      subtitle: 'Standard Commercial Terms · Legal Review Copy',
-      includePageNumbers: true,
-      blocks: [
-        { type: 'heading1', text: '1. Scope & Service Levels' },
+    const deck3 = await createPptxFromSpec({
+      filename: 'Incident_Response_Playbook.pptx',
+      title: 'Incident Escalation Playbook',
+      subtitle: 'Engineering & Operations · v2.1',
+      themePreset: 'teal_trust',
+      slides: [
         {
-          type: 'paragraph',
-          text: 'Provider guarantees 99.9% monthly platform uptime and Net 30 invoice settlement terms.',
+          layout: 'cover',
+          eyebrow: 'Operations SOP',
+          title: 'Incident Escalation Playbook',
+          subtitle: 'Severity tiers, response SLAs, and post-incident review workflow',
         },
-        { type: 'heading1', text: '2. Limitation of Liability' },
         {
-          type: 'paragraph',
-          text: 'Aggregate liability under this Agreement shall not exceed twelve (12) months of fees paid prior to the claim.',
-        },
-      ],
-    });
-    fs.writeFileSync(this.resolveSafeFilePath(fileId2), doc2.buffer);
-
-    const doc3 = await createDocxFromSpec({
-      filename: 'Incident_Response_SOP.docx',
-      title: 'Incident Escalation SOP',
-      subtitle: 'Standard Operating Procedure · v2.1',
-      includePageNumbers: true,
-      blocks: [
-        { type: 'heading1', text: '1. Severity Classification' },
-        {
-          type: 'table',
+          layout: 'table',
+          eyebrow: 'SLA Matrix',
+          title: 'Severity Classification',
           headers: ['Severity', 'Response SLA', 'Escalation Owner'],
           rows: [
             ['SEV-1 Critical', '15 minutes', 'On-Call Engineering Lead'],
@@ -342,50 +420,50 @@ export class WorkspaceStore {
         },
       ],
     });
-    fs.writeFileSync(this.resolveSafeFilePath(fileId3), doc3.buffer);
+    fs.writeFileSync(this.resolveSafeFilePath(fileId3), deck3.buffer);
 
-    const att1: DocxAttachment = {
+    const att1: SlideAttachment = {
       id: fileId1,
       sessionId,
-      filename: doc1.filename,
+      filename: deck1.filename,
       title: 'Q4 Operations & Budget Review',
-      sizeBytes: doc1.buffer.length,
+      sizeBytes: deck1.buffer.length,
       createdAt: todayIso,
       updatedAt: todayIso,
       version: 1,
-      summary: 'Executive operational briefing with KPI comparison table and action checklist.',
-      pageCountEstimate: doc1.pageCountEstimate,
-      wordCount: doc1.wordCount,
+      summary: '5-slide executive deck with KPI stat cards, regional bar chart, scorecard table, and speaker notes.',
+      slideCount: deck1.slideCount,
+      wordCount: deck1.wordCount,
       source: 'generated',
     };
 
-    const att2: DocxAttachment = {
+    const att2: SlideAttachment = {
       id: fileId2,
       sessionId,
-      filename: doc2.filename,
-      title: 'Master Services Agreement',
-      sizeBytes: doc2.buffer.length,
+      filename: deck2.filename,
+      title: 'Q1 Product Launch Keynote',
+      sizeBytes: deck2.buffer.length,
       createdAt: yesterdayIso,
       updatedAt: yesterdayIso,
       version: 1,
-      summary: 'Commercial MSA template ready for redline review.',
-      pageCountEstimate: doc2.pageCountEstimate,
-      wordCount: doc2.wordCount,
+      summary: '2-slide launch keynote template with phased rollout timeline.',
+      slideCount: deck2.slideCount,
+      wordCount: deck2.wordCount,
       source: 'uploaded',
     };
 
-    const att3: DocxAttachment = {
+    const att3: SlideAttachment = {
       id: fileId3,
       sessionId,
-      filename: doc3.filename,
-      title: 'Incident Escalation SOP',
-      sizeBytes: doc3.buffer.length,
+      filename: deck3.filename,
+      title: 'Incident Escalation Playbook',
+      sizeBytes: deck3.buffer.length,
       createdAt: earlierIso,
       updatedAt: earlierIso,
       version: 1,
-      summary: 'Severity SLA response matrix and escalation guidelines.',
-      pageCountEstimate: doc3.pageCountEstimate,
-      wordCount: doc3.wordCount,
+      summary: '2-slide incident response SLA matrix deck.',
+      slideCount: deck3.slideCount,
+      wordCount: deck3.wordCount,
       source: 'generated',
     };
 
@@ -394,7 +472,7 @@ export class WorkspaceStore {
       sessionId,
       role: 'user',
       content:
-        'Prepare a clean Q4 Operations & Budget Review Word document with an executive callout, KPI comparison table, and priority action items.',
+        'Prepare a 5-slide Q4 Operations & Budget Review presentation (.pptx) with headline KPI stat cards, a regional performance chart, a department variance table, and speaker notes.',
       createdAt: todayIso,
     };
 
@@ -402,17 +480,17 @@ export class WorkspaceStore {
       id: 'msg_seed_2',
       sessionId,
       role: 'assistant',
-      content: `I have prepared **Q4_Operations_Review.docx** with an executive summary callout, a 5-column KPI comparison table, and prioritized next steps.\n\nClick the file card below to open it in the DOCX viewer, inspect the OOXML structure, or download the document.`,
+      content: `I have prepared **Q4_Operations_Review.pptx** with 5 structured widescreen slides: cover slide, headline KPI stat cards, a native regional comparison chart, a department variance scorecard, and priority next steps with speaker notes.\n\nClick the deck card below to inspect every slide in the PowerPoint viewer, review speaker notes, inspect OOXML, or download the \`.pptx\` file.`,
       createdAt: todayIso,
       thoughtText:
-        'Structuring Q4 Operations & Budget Review as US Letter portrait with 1-inch margins.\n1. Opening Executive Summary callout box with clear accent rule.\n2. Section 1 narrative + 5-column Department KPI table using explicit DXA column widths (total 9360 DXA).\n3. Section 2 priority bullet list with bold lead-ins and OOXML numbering.',
+        'Structuring Q4 Operations & Budget Review as a 16:9 widescreen presentation (10" x 5.625") using the Vod Solar Amber palette.\n1. Dark cover slide with geometric visual motif.\n2. 3-card KPI highlight slide (+14.2% velocity, 97.8% dispatch, $1.85 unit savings).\n3. Native PowerPoint column chart comparing Q3 baseline vs Q4 actuals + key driver bullets.\n4. Department KPI variance table with budget takeaway callout.\n5. Closing next-steps slide with presenter notes.',
       toolSteps: [
         {
           id: 'step_seed_1',
-          toolName: 'create_docx',
-          label: 'Created Q4_Operations_Review.docx',
+          toolName: 'create_pptx',
+          label: 'Created Q4_Operations_Review.pptx',
           status: 'finished',
-          summary: `${doc1.wordCount} words · ${doc1.pageCountEstimate} page(s)`,
+          summary: `${deck1.slideCount} slides · ${deck1.wordCount} words`,
           timestamp: todayIso,
         },
       ],
@@ -471,24 +549,24 @@ export class WorkspaceStore {
     return [...msgs].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
-  getSessionFiles(sessionId: string): DocxAttachment[] {
+  getSessionFiles(sessionId: string): SlideAttachment[] {
     return this.files
       .filter((f) => f.sessionId === sessionId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  getAllFiles(): DocxAttachment[] {
+  getAllFiles(): SlideAttachment[] {
     return [...this.files].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  getFileMeta(fileId: string): DocxAttachment | undefined {
+  getFileMeta(fileId: string): SlideAttachment | undefined {
     return this.files.find((f) => f.id === fileId);
   }
 
   getFileBuffer(fileId: string): Buffer {
     const targetPath = this.resolveSafeFilePath(fileId);
     if (!fs.existsSync(targetPath)) {
-      throw new Error('DOCX file binary not found on disk.');
+      throw new Error('PPTX file binary not found on disk.');
     }
     return fs.readFileSync(targetPath);
   }
@@ -498,7 +576,7 @@ export class WorkspaceStore {
     try {
       return await fs.promises.readFile(targetPath);
     } catch {
-      throw new Error('DOCX file binary not found on disk.');
+      throw new Error('PPTX file binary not found on disk.');
     }
   }
 
@@ -530,9 +608,9 @@ export class WorkspaceStore {
   renameSessionIfDefault(sessionId: string, firstPrompt: string): void {
     const session = this.sessions.find((s) => s.id === sessionId);
     if (!session) return;
-    if (session.title === 'New Chat' || session.title === 'Untitled Word Session') {
+    if (session.title === 'New Chat' || session.title === 'Untitled Slide Deck') {
       const cleaned = firstPrompt.replace(/\s+/g, ' ').trim();
-      session.title = cleaned.length > 52 ? `${cleaned.slice(0, 49)}...` : cleaned || 'Word Document';
+      session.title = cleaned.length > 52 ? `${cleaned.slice(0, 49)}...` : cleaned || 'Presentation';
       this.schedulePersist({ index: true });
       this.broadcast('workspace_updated', { kind: 'session_updated', session });
     }
@@ -598,17 +676,17 @@ export class WorkspaceStore {
     this.schedulePersist({ index: true, sessionId });
   }
 
-  saveDocxFile(params: {
+  savePptxFile(params: {
     sessionId: string;
     filename: string;
     title: string;
     buffer: Buffer;
     summary: string;
+    slideCount: number;
     wordCount: number;
-    pageCountEstimate: number;
     source: 'generated' | 'uploaded' | 'edited';
     requestedId?: string;
-  }): DocxAttachment {
+  }): SlideAttachment {
     const cleanId =
       params.requestedId && isValidEntityId(params.requestedId) ? params.requestedId : undefined;
     if (cleanId) {
@@ -619,7 +697,7 @@ export class WorkspaceStore {
     }
 
     const now = new Date().toISOString();
-    const safeName = sanitizeDocxFilename(params.filename);
+    const safeName = sanitizePptxFilename(params.filename);
     const fileId = cleanId || `file_${crypto.randomBytes(6).toString('hex')}`;
     this.ensureStorageDirs();
     fs.writeFileSync(this.resolveSafeFilePath(fileId), params.buffer);
@@ -628,17 +706,17 @@ export class WorkspaceStore {
       (f) => f.sessionId === params.sessionId && f.filename.toLowerCase() === safeName.toLowerCase(),
     );
 
-    const attachment: DocxAttachment = {
+    const attachment: SlideAttachment = {
       id: fileId,
       sessionId: params.sessionId,
       filename: safeName,
-      title: params.title || safeName.replace(/\.docx$/i, ''),
+      title: params.title || safeName.replace(/\.pptx$/i, ''),
       sizeBytes: params.buffer.length,
       createdAt: now,
       updatedAt: now,
       version: existingSameName.length + 1,
       summary: params.summary,
-      pageCountEstimate: params.pageCountEstimate,
+      slideCount: params.slideCount,
       wordCount: params.wordCount,
       source: params.source,
     };

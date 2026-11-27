@@ -7,19 +7,20 @@ import {
   ThinkingLevel,
   Type,
 } from '@google/genai';
-import type { AgentToolStep, DocxAttachment } from '../src/types/vod.ts';
+import type { AgentToolStep, SlideAttachment } from '../src/types/vod.ts';
 import {
-  acceptAllDocxChangesBuffer,
-  addCommentToDocxBuffer,
-  createDocxFromSpec,
-  type DocxBlockInput,
-  editDocxBuffer,
-  inspectDocxBuffer,
-  searchDocxBuffer,
-} from './docxEngine.ts';
-import { formatBytes } from './docxUtils.ts';
+  addCommentToPptxBuffer,
+  createPptxFromSpec,
+  deleteSlideFromPptxBuffer,
+  editPptxBuffer,
+  inspectPptxBuffer,
+  type PptxThemePresetName,
+  searchPptxBuffer,
+  type SlideSpecInput,
+} from './pptxEngine.ts';
+import { formatBytes } from './pptxUtils.ts';
 import { workspaceStore } from './store.ts';
-import { buildVodWordSystemPrompt } from './systemPrompt.ts';
+import { buildVodSlideSystemPrompt } from './systemPrompt.ts';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -40,105 +41,190 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: 'list_files',
     description:
-      'List available .docx files in the current session or across the workspace with file IDs, word counts, and summaries.',
+      'List available .pptx presentations in the current session or across the workspace with file IDs, slide counts, word counts, and summaries.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         includeAllSessions: {
           type: Type.BOOLEAN,
-          description: 'If true, lists all files ever created or attached.',
+          description: 'If true, lists all presentation files ever created or attached.',
         },
       },
     },
   },
   {
-    name: 'inspect_docx',
+    name: 'inspect_pptx',
     description:
-      'Inspect a .docx file: extracts full text, outline headings, word/table counts, comments, tracked redlines, and OOXML validation.',
+      'Inspect a .pptx file: extracts slide dimensions, theme colors, per-slide shapes/tables/charts, speaker notes, review comments, and OOXML validation.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        fileId: { type: Type.STRING, description: 'The ID of the .docx file to inspect.' },
+        fileId: { type: Type.STRING, description: 'The ID of the .pptx file to inspect.' },
       },
       required: ['fileId'],
     },
   },
   {
-    name: 'search_docx',
+    name: 'search_pptx',
     description:
-      'Search inside a large .docx file for matching paragraphs by keyword or phrase.',
+      'Search inside a .pptx presentation across slide text, tables, and speaker notes by keyword or phrase.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        fileId: { type: Type.STRING, description: 'The ID of the .docx file to search.' },
+        fileId: { type: Type.STRING, description: 'The ID of the .pptx file to search.' },
         query: { type: Type.STRING, description: 'Search phrase or keyword.' },
       },
       required: ['fileId', 'query'],
     },
   },
   {
-    name: 'create_docx',
+    name: 'create_pptx',
     description:
-      'Create a polished Microsoft Word (.docx) document using the under-the-hood DOCX engine.',
+      'Create a polished Microsoft PowerPoint (.pptx) presentation using the under-the-hood PPTX engine with curated themes, diverse layouts, native PowerPoint charts, tables, KPI cards, and speaker notes.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        filename: { type: Type.STRING, description: 'Filename ending in .docx.' },
-        title: { type: Type.STRING, description: 'Document title.' },
-        subtitle: { type: Type.STRING, description: 'Optional subtitle line.' },
-        pageSize: { type: Type.STRING, description: '"letter" (default) or "a4".' },
-        orientation: { type: Type.STRING, description: '"portrait" (default) or "landscape".' },
-        headerText: { type: Type.STRING, description: 'Optional running header text.' },
-        summary: { type: Type.STRING, description: 'Short 1-sentence summary of the document.' },
-        blocks: {
+        filename: { type: Type.STRING, description: 'Filename ending in .pptx.' },
+        title: { type: Type.STRING, description: 'Presentation title.' },
+        subtitle: { type: Type.STRING, description: 'Optional subtitle or presenter line.' },
+        layout: {
+          type: Type.STRING,
+          description: '"16x9" (default widescreen 10x5.625 in) or "wide" (13.333x7.5 in).',
+        },
+        themePreset: {
+          type: Type.STRING,
+          description:
+            'One of: solar_amber, midnight_executive, warm_terracotta, forest_moss, teal_trust, charcoal_minimal.',
+        },
+        summary: { type: Type.STRING, description: 'Short 1-sentence summary of the presentation.' },
+        slides: {
           type: Type.ARRAY,
-          description: 'Ordered document content blocks.',
+          description: 'Ordered slide specifications.',
           items: {
             type: Type.OBJECT,
             properties: {
-              type: {
+              layout: {
                 type: Type.STRING,
                 description:
-                  'One of: cover_page, heading1, heading2, heading3, paragraph, bullet_list, numbered_list, table, key_values, callout, quote, divider, page_break, toc.',
+                  'One of: cover, section, content, two_column, stats, cards, table, chart, timeline, closing.',
               },
-              text: { type: Type.STRING, description: 'Text for heading, paragraph, quote, callout, or cover_page.' },
-              subtitle: { type: Type.STRING, description: 'Subtitle when type is cover_page.' },
-              calloutTitle: { type: Type.STRING, description: 'Title when type is callout.' },
-              items: { type: Type.ARRAY, items: { type: Type.STRING } },
-              headers: { type: Type.ARRAY, items: { type: Type.STRING } },
-              rows: {
+              title: { type: Type.STRING, description: 'Concise slide headline.' },
+              subtitle: { type: Type.STRING, description: 'Optional subheadline.' },
+              eyebrow: { type: Type.STRING, description: 'Optional short section eyebrow label.' },
+              body: { type: Type.STRING, description: 'Optional concise body paragraph.' },
+              bullets: {
                 type: Type.ARRAY,
-                items: { type: Type.ARRAY, items: { type: Type.STRING } },
+                items: { type: Type.STRING },
+                description: 'Concise bullet points for content, chart, or closing slides.',
               },
-              pairs: {
+              leftTitle: { type: Type.STRING, description: 'Left column title for two_column layout.' },
+              leftBullets: {
                 type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'Left column bullets for two_column layout.',
+              },
+              rightTitle: { type: Type.STRING, description: 'Right column title for two_column layout.' },
+              rightBullets: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'Right column bullets for two_column layout.',
+              },
+              stats: {
+                type: Type.ARRAY,
+                description: 'Up to 4 KPI stat cards for stats layout.',
                 items: {
                   type: Type.OBJECT,
                   properties: {
-                    label: { type: Type.STRING },
                     value: { type: Type.STRING },
+                    label: { type: Type.STRING },
+                    delta: { type: Type.STRING },
                   },
-                  required: ['label', 'value'],
+                  required: ['value', 'label'],
                 },
               },
+              cards: {
+                type: Type.ARRAY,
+                description: 'Up to 6 structured cards for cards layout.',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    body: { type: Type.STRING },
+                    tag: { type: Type.STRING },
+                  },
+                  required: ['title', 'body'],
+                },
+              },
+              headers: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'Table header columns for table layout.',
+              },
+              rows: {
+                type: Type.ARRAY,
+                items: { type: Type.ARRAY, items: { type: Type.STRING } },
+                description: 'Table data rows for table layout.',
+              },
+              chartType: {
+                type: Type.STRING,
+                description: 'One of: col, bar, line, pie, doughnut (for chart layout).',
+              },
+              chartTitle: { type: Type.STRING, description: 'Chart title.' },
+              chartCategories: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'X-axis categories or slice labels.',
+              },
+              chartSeries: {
+                type: Type.ARRAY,
+                description: 'Data series for chart layout.',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    name: { type: Type.STRING },
+                    values: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+                    color: { type: Type.STRING },
+                  },
+                  required: ['name', 'values'],
+                },
+              },
+              timeline: {
+                type: Type.ARRAY,
+                description: 'Up to 5 milestones for timeline layout.',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    step: { type: Type.STRING },
+                    title: { type: Type.STRING },
+                    detail: { type: Type.STRING },
+                  },
+                  required: ['step', 'title', 'detail'],
+                },
+              },
+              calloutTitle: { type: Type.STRING, description: 'Optional callout panel heading.' },
+              calloutText: { type: Type.STRING, description: 'Optional callout panel takeaway.' },
+              notes: { type: Type.STRING, description: 'Presenter speaker notes for this slide.' },
+              darkBackground: {
+                type: Type.BOOLEAN,
+                description: 'Optional override to render slide on dark theme surface.',
+              },
             },
-            required: ['type'],
+            required: ['layout', 'title'],
           },
         },
       },
-      required: ['filename', 'title', 'blocks'],
+      required: ['filename', 'title', 'slides'],
     },
   },
   {
-    name: 'edit_docx',
+    name: 'edit_pptx',
     description:
-      'Edit an existing .docx file: merges fragmented Word XML runs, performs text replacements (with optional tracked redline changes), or appends structured blocks.',
+      'Edit an existing .pptx presentation: perform targeted OOXML text replacements across slides (or on a specific slideIndex) and update presenter speaker notes.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        fileId: { type: Type.STRING, description: 'Source .docx file ID.' },
+        fileId: { type: Type.STRING, description: 'Source .pptx file ID.' },
         newFilename: { type: Type.STRING, description: 'Optional updated filename.' },
-        trackedChange: { type: Type.BOOLEAN, description: 'If true, emits Word Tracked Changes (<w:ins>/<w:del>).' },
         replacements: {
           type: Type.ARRAY,
           items: {
@@ -146,52 +232,52 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
             properties: {
               find: { type: Type.STRING },
               replace: { type: Type.STRING },
+              slideIndex: { type: Type.NUMBER, description: 'Optional 1-based slide index to scope replacement.' },
             },
             required: ['find', 'replace'],
           },
         },
-        appendBlocks: {
+        notesUpdates: {
           type: Type.ARRAY,
           items: {
             type: Type.OBJECT,
             properties: {
-              type: { type: Type.STRING },
-              text: { type: Type.STRING },
-              items: { type: Type.ARRAY, items: { type: Type.STRING } },
+              slideIndex: { type: Type.NUMBER, description: '1-based slide index.' },
+              notes: { type: Type.STRING, description: 'Updated speaker notes text.' },
             },
-            required: ['type'],
+            required: ['slideIndex', 'notes'],
           },
         },
-        summary: { type: Type.STRING },
+        summary: { type: Type.STRING, description: 'Short summary of changes applied.' },
       },
       required: ['fileId'],
     },
   },
   {
-    name: 'add_docx_comment',
+    name: 'add_pptx_comment',
     description:
-      'Attach an anchored Microsoft Word review comment inside word/comments.xml.',
+      'Attach a Microsoft PowerPoint review comment onto a specific slide inside ppt/comments/commentN.xml.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        fileId: { type: Type.STRING },
-        commentText: { type: Type.STRING },
-        anchorText: { type: Type.STRING, description: 'Exact phrase to anchor the comment to.' },
+        fileId: { type: Type.STRING, description: 'Target .pptx file ID.' },
+        slideIndex: { type: Type.NUMBER, description: '1-based slide number to comment on.' },
+        commentText: { type: Type.STRING, description: 'Review comment text.' },
       },
-      required: ['fileId', 'commentText'],
+      required: ['fileId', 'slideIndex', 'commentText'],
     },
   },
   {
-    name: 'accept_docx_changes',
+    name: 'delete_pptx_slide',
     description:
-      'Accept all tracked insertions and deletions in a redlined .docx into a clean final copy.',
+      'Remove a slide by 1-based slide index from a .pptx presentation.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        fileId: { type: Type.STRING },
-        newFilename: { type: Type.STRING },
+        fileId: { type: Type.STRING, description: 'Target .pptx file ID.' },
+        slideIndex: { type: Type.NUMBER, description: '1-based slide number to delete.' },
       },
-      required: ['fileId'],
+      required: ['fileId', 'slideIndex'],
     },
   },
 ];
@@ -201,7 +287,16 @@ export interface AgentStreamEvent {
   payload: unknown;
 }
 
-export async function runAutonomousWordAgent(params: {
+const VALID_THEME_PRESETS = new Set<PptxThemePresetName>([
+  'solar_amber',
+  'midnight_executive',
+  'warm_terracotta',
+  'forest_moss',
+  'teal_trust',
+  'charcoal_minimal',
+]);
+
+export async function runAutonomousSlideAgent(params: {
   sessionId: string;
   userPrompt: string;
   attachedFileId?: string;
@@ -210,10 +305,10 @@ export async function runAutonomousWordAgent(params: {
   assistantText: string;
   thoughtText: string;
   toolSteps: AgentToolStep[];
-  attachments: DocxAttachment[];
+  attachments: SlideAttachment[];
 }> {
   const ai = getGeminiClient();
-  const systemInstruction = buildVodWordSystemPrompt();
+  const systemInstruction = buildVodSlideSystemPrompt();
 
   const historyMessages = workspaceStore.getSessionMessages(params.sessionId);
   const contents: Content[] = [];
@@ -222,7 +317,7 @@ export async function runAutonomousWordAgent(params: {
     let text = msg.content;
     if (msg.attachments && msg.attachments.length > 0) {
       const fileList = msg.attachments
-        .map((a) => `[DOCX: "${a.filename}", fileId="${a.id}", ${a.wordCount} words]`)
+        .map((a) => `[PPTX: "${a.filename}", fileId="${a.id}", ${a.slideCount} slides, ${a.wordCount} words]`)
         .join(' ');
       text = `${text}\n\n${fileList}`;
     }
@@ -236,7 +331,7 @@ export async function runAutonomousWordAgent(params: {
   if (params.attachedFileId) {
     const fileMeta = workspaceStore.getFileMeta(params.attachedFileId);
     if (fileMeta) {
-      promptWithContext = `${params.userPrompt}\n\n[Attached DOCX file: filename="${fileMeta.filename}", fileId="${fileMeta.id}", size=${formatBytes(fileMeta.sizeBytes)}. Inspect it with inspect_docx before answering or editing.]`;
+      promptWithContext = `${params.userPrompt}\n\n[Attached PPTX deck: filename="${fileMeta.filename}", fileId="${fileMeta.id}", ${fileMeta.slideCount} slides, size=${formatBytes(fileMeta.sizeBytes)}. Inspect it with inspect_pptx before answering or editing.]`;
     }
   }
 
@@ -248,7 +343,7 @@ export async function runAutonomousWordAgent(params: {
   }
 
   const toolSteps: AgentToolStep[] = [];
-  const producedAttachments: DocxAttachment[] = [];
+  const producedAttachments: SlideAttachment[] = [];
   let accumulatedThoughts = '';
   let finalAssistantText = '';
 
@@ -275,7 +370,6 @@ export async function runAutonomousWordAgent(params: {
     for await (const chunk of stream) {
       const candidateParts = chunk.candidates?.[0]?.content?.parts ?? [];
       for (const part of candidateParts) {
-        // Preserve thoughtSignature and functionCall parts faithfully for multi-turn continuity
         if (part.functionCall) {
           collectedFunctionCalls.push(part.functionCall);
           collectedModelParts.push(part);
@@ -315,13 +409,13 @@ export async function runAutonomousWordAgent(params: {
       const args = (call.args ?? {}) as Record<string, unknown>;
 
       const labelMap: Record<string, string> = {
-        list_files: 'Listing files',
-        inspect_docx: 'Inspecting DOCX',
-        search_docx: `Searching "${String(args.query || '')}"`,
-        create_docx: `Creating ${String(args.filename || 'document.docx')}`,
-        edit_docx: 'Editing DOCX',
-        add_docx_comment: 'Adding comment',
-        accept_docx_changes: 'Accepting changes',
+        list_files: 'Listing presentations',
+        inspect_pptx: 'Inspecting PPTX deck',
+        search_pptx: `Searching "${String(args.query || '')}"`,
+        create_pptx: `Building ${String(args.filename || 'Presentation.pptx')}`,
+        edit_pptx: 'Editing PPTX deck',
+        add_pptx_comment: `Commenting on Slide ${String(args.slideIndex || 1)}`,
+        delete_pptx_slide: `Removing Slide ${String(args.slideIndex || '')}`,
       };
 
       const step: AgentToolStep = {
@@ -334,7 +428,6 @@ export async function runAutonomousWordAgent(params: {
       toolSteps.push(step);
       params.onEvent({ type: 'tool_update', payload: { ...step } });
 
-      // Transition visibly to processing
       step.status = 'processing';
       params.onEvent({ type: 'tool_update', payload: { ...step } });
 
@@ -351,176 +444,176 @@ export async function runAutonomousWordAgent(params: {
               filename: f.filename,
               title: f.title,
               size: formatBytes(f.sizeBytes),
+              slideCount: f.slideCount,
               wordCount: f.wordCount,
               version: f.version,
               summary: f.summary,
             })),
           };
-          step.summary = `${files.length} file(s)`;
-        } else if (toolName === 'inspect_docx') {
+          step.summary = `${files.length} deck(s)`;
+        } else if (toolName === 'inspect_pptx') {
           const fileId = String(args.fileId || '');
           const meta = workspaceStore.getFileMeta(fileId);
           if (!meta) throw new Error(`File "${fileId}" not found.`);
           const buffer = workspaceStore.getFileBuffer(fileId);
-          const inspection = await inspectDocxBuffer(buffer, meta);
+          const inspection = await inspectPptxBuffer(buffer, meta);
           toolOutput = {
             fileId: meta.id,
             filename: meta.filename,
+            slideCount: inspection.slideCount,
             wordCount: inspection.wordCount,
-            paragraphCount: inspection.paragraphCount,
             tableCount: inspection.tableCount,
-            outline: inspection.outline,
+            chartCount: inspection.chartCount,
+            theme: inspection.theme,
+            slidesOutline: inspection.slides.map((s) => ({
+              index: s.index,
+              title: s.title,
+              notes: s.notes,
+              wordCount: s.wordCount,
+            })),
             comments: inspection.comments,
-            trackedChanges: inspection.trackedChanges,
             validation: inspection.validation,
-            textPreview: inspection.markdownPreview.slice(0, 14000),
+            deckPreview: inspection.markdownPreview.slice(0, 14000),
           };
-          step.summary = `${inspection.wordCount} words`;
-        } else if (toolName === 'search_docx') {
+          step.summary = `${inspection.slideCount} slides · ${inspection.wordCount} words`;
+        } else if (toolName === 'search_pptx') {
           const fileId = String(args.fileId || '');
           const meta = workspaceStore.getFileMeta(fileId);
           if (!meta) throw new Error(`File "${fileId}" not found.`);
           const buffer = workspaceStore.getFileBuffer(fileId);
-          const found = await searchDocxBuffer(buffer, String(args.query || ''));
+          const found = await searchPptxBuffer(buffer, String(args.query || ''));
           toolOutput = found;
           step.summary = `${found.matches.length} match(es)`;
-        } else if (toolName === 'create_docx') {
-          const blocks = Array.isArray(args.blocks) ? (args.blocks as DocxBlockInput[]) : [];
-          const created = await createDocxFromSpec({
-            filename: String(args.filename || 'Document.docx'),
-            title: String(args.title || 'Document'),
+        } else if (toolName === 'create_pptx') {
+          const slides = Array.isArray(args.slides) ? (args.slides as SlideSpecInput[]) : [];
+          const requestedTheme = String(args.themePreset || 'solar_amber') as PptxThemePresetName;
+          const themePreset = VALID_THEME_PRESETS.has(requestedTheme) ? requestedTheme : 'solar_amber';
+
+          const created = await createPptxFromSpec({
+            filename: String(args.filename || 'Presentation.pptx'),
+            title: String(args.title || 'Presentation'),
             subtitle: args.subtitle ? String(args.subtitle) : undefined,
-            pageSize: args.pageSize === 'a4' ? 'a4' : 'letter',
-            orientation: args.orientation === 'landscape' ? 'landscape' : 'portrait',
-            headerText: args.headerText ? String(args.headerText) : undefined,
-            includePageNumbers: true,
-            blocks,
+            layout: args.layout === 'wide' ? 'wide' : '16x9',
+            themePreset,
+            slides,
           });
 
-          const saved = workspaceStore.saveDocxFile({
+          const saved = workspaceStore.savePptxFile({
             sessionId: params.sessionId,
             filename: created.filename,
             title: String(args.title || created.filename),
             buffer: created.buffer,
-            summary: String(args.summary || `Generated ${created.filename}`),
+            summary: String(args.summary || `${created.slideCount}-slide presentation`),
+            slideCount: created.slideCount,
             wordCount: created.wordCount,
-            pageCountEstimate: created.pageCountEstimate,
             source: 'generated',
           });
           producedAttachments.push(saved);
-          step.summary = `${created.wordCount} words · ${formatBytes(saved.sizeBytes)}`;
+          step.summary = `${created.slideCount} slides · ${formatBytes(saved.sizeBytes)}`;
           toolOutput = {
             success: true,
             fileId: saved.id,
             filename: saved.filename,
             size: formatBytes(saved.sizeBytes),
+            slideCount: created.slideCount,
             wordCount: created.wordCount,
-            pageCountEstimate: created.pageCountEstimate,
           };
-        } else if (toolName === 'edit_docx') {
+        } else if (toolName === 'edit_pptx') {
           const fileId = String(args.fileId || '');
           const meta = workspaceStore.getFileMeta(fileId);
           if (!meta) throw new Error(`File "${fileId}" not found.`);
           const srcBuffer = workspaceStore.getFileBuffer(fileId);
-          const edited = await editDocxBuffer(srcBuffer, {
+          const edited = await editPptxBuffer(srcBuffer, {
             replacements: Array.isArray(args.replacements)
-              ? (args.replacements as Array<{ find: string; replace: string }>)
+              ? (args.replacements as Array<{ find: string; replace: string; slideIndex?: number }>)
               : [],
-            trackedChange: Boolean(args.trackedChange),
-            author: 'Vod Word',
-            appendBlocks: Array.isArray(args.appendBlocks)
-              ? (args.appendBlocks as DocxBlockInput[])
+            notesUpdates: Array.isArray(args.notesUpdates)
+              ? (args.notesUpdates as Array<{ slideIndex: number; notes: string }>)
               : [],
           });
 
-          const nextFilename = args.newFilename
-            ? String(args.newFilename)
-            : args.trackedChange && !meta.filename.includes('Redlined')
-              ? meta.filename.replace(/\.docx$/i, '_Redlined.docx')
-              : meta.filename;
-
-          const saved = workspaceStore.saveDocxFile({
+          const nextFilename = args.newFilename ? String(args.newFilename) : meta.filename;
+          const saved = workspaceStore.savePptxFile({
             sessionId: params.sessionId,
             filename: nextFilename,
             title: meta.title,
             buffer: edited.buffer,
             summary: String(
               args.summary ||
-                `Applied ${edited.totalReplacements} edit(s) and ${edited.appendedBlocks} appended block(s).`,
+                `Applied ${edited.totalReplacements} replacement(s) and ${edited.updatedNotesCount} note update(s).`,
             ),
+            slideCount: edited.slideCount,
             wordCount: edited.wordCount,
-            pageCountEstimate: edited.pageCountEstimate,
             source: 'edited',
           });
           producedAttachments.push(saved);
-          step.summary = `${edited.totalReplacements} edit(s)`;
+          step.summary = `${edited.totalReplacements} edit(s) · ${edited.slideCount} slides`;
           toolOutput = {
             success: true,
             fileId: saved.id,
             filename: saved.filename,
             totalReplacements: edited.totalReplacements,
-            appendedBlocks: edited.appendedBlocks,
+            updatedNotesCount: edited.updatedNotesCount,
+            slideCount: edited.slideCount,
             wordCount: edited.wordCount,
           };
-        } else if (toolName === 'add_docx_comment') {
+        } else if (toolName === 'add_pptx_comment') {
           const fileId = String(args.fileId || '');
           const meta = workspaceStore.getFileMeta(fileId);
           if (!meta) throw new Error(`File "${fileId}" not found.`);
           const srcBuffer = workspaceStore.getFileBuffer(fileId);
-          const commented = await addCommentToDocxBuffer(
+          const slideIndex = Number(args.slideIndex) || 1;
+          const commented = await addCommentToPptxBuffer(
             srcBuffer,
+            slideIndex,
             String(args.commentText || ''),
-            'Vod Word',
-            args.anchorText ? String(args.anchorText) : undefined,
+            'Vod Slide',
           );
-          const saved = workspaceStore.saveDocxFile({
+          const saved = workspaceStore.savePptxFile({
             sessionId: params.sessionId,
             filename: meta.filename.includes('Commented')
               ? meta.filename
-              : meta.filename.replace(/\.docx$/i, '_Commented.docx'),
+              : meta.filename.replace(/\.pptx$/i, '_Commented.pptx'),
             title: meta.title,
             buffer: commented.buffer,
-            summary: `Added comment #${commented.commentId}`,
+            summary: `Added slide ${slideIndex} review comment #${commented.commentId}`,
+            slideCount: meta.slideCount,
             wordCount: meta.wordCount,
-            pageCountEstimate: meta.pageCountEstimate,
             source: 'edited',
           });
           producedAttachments.push(saved);
-          step.summary = `Comment #${commented.commentId}`;
+          step.summary = `Slide ${slideIndex} · #${commented.commentId}`;
           toolOutput = {
             success: true,
             fileId: saved.id,
             filename: saved.filename,
             commentId: commented.commentId,
-            anchored: commented.anchored,
           };
-        } else if (toolName === 'accept_docx_changes') {
+        } else if (toolName === 'delete_pptx_slide') {
           const fileId = String(args.fileId || '');
           const meta = workspaceStore.getFileMeta(fileId);
           if (!meta) throw new Error(`File "${fileId}" not found.`);
           const srcBuffer = workspaceStore.getFileBuffer(fileId);
-          const accepted = await acceptAllDocxChangesBuffer(srcBuffer);
-          const cleanName = args.newFilename
-            ? String(args.newFilename)
-            : meta.filename.replace(/_Redlined/i, '').replace(/\.docx$/i, '_Final.docx');
-          const saved = workspaceStore.saveDocxFile({
+          const slideIndex = Number(args.slideIndex);
+          const deleted = await deleteSlideFromPptxBuffer(srcBuffer, slideIndex);
+          const saved = workspaceStore.savePptxFile({
             sessionId: params.sessionId,
-            filename: cleanName,
+            filename: meta.filename,
             title: meta.title,
-            buffer: accepted.buffer,
-            summary: `Accepted ${accepted.acceptedInsertions} insertion(s), ${accepted.acceptedDeletions} deletion(s).`,
-            wordCount: meta.wordCount,
-            pageCountEstimate: meta.pageCountEstimate,
+            buffer: deleted.buffer,
+            summary: `Removed slide ${slideIndex}; ${deleted.slideCount} slides remaining.`,
+            slideCount: deleted.slideCount,
+            wordCount: deleted.wordCount,
             source: 'edited',
           });
           producedAttachments.push(saved);
-          step.summary = `Clean copy ready`;
+          step.summary = `${deleted.slideCount} slides remaining`;
           toolOutput = {
             success: true,
             fileId: saved.id,
             filename: saved.filename,
-            acceptedInsertions: accepted.acceptedInsertions,
-            acceptedDeletions: accepted.acceptedDeletions,
+            slideCount: deleted.slideCount,
+            wordCount: deleted.wordCount,
           };
         } else {
           throw new Error(`Unsupported tool "${toolName}".`);

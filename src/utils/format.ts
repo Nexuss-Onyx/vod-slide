@@ -1,4 +1,4 @@
-import type { DocxAttachment } from '../types/vod';
+import type { SlideAttachment } from '../types/vod';
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -32,20 +32,20 @@ export function formatClockTime(iso: string): string {
 
 export interface FileTimeGroup {
   label: 'Today' | 'Yesterday' | 'Earlier';
-  files: DocxAttachment[];
+  files: SlideAttachment[];
 }
 
 export function categorizeFilesByTime(
-  files: DocxAttachment[],
+  files: SlideAttachment[],
   nowMs = Date.now(),
 ): FileTimeGroup[] {
   const now = new Date(nowMs);
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const startOfYesterday = startOfToday - 24 * 60 * 60 * 1000;
 
-  const today: DocxAttachment[] = [];
-  const yesterday: DocxAttachment[] = [];
-  const earlier: DocxAttachment[] = [];
+  const today: SlideAttachment[] = [];
+  const yesterday: SlideAttachment[] = [];
+  const earlier: SlideAttachment[] = [];
 
   const sorted = [...files].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   for (const file of sorted) {

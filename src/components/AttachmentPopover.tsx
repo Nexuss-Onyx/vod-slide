@@ -1,18 +1,19 @@
-import { Eye, Loader2, Upload, X } from 'lucide-react';
+import { Eye, Loader2, Plus, Upload, X } from 'lucide-react';
 import { useEffect, useRef } from 'react';
-import type { DocxAttachment } from '../types/vod';
+import type { SlideAttachment } from '../types/vod';
 import { categorizeFilesByTime, formatBytes, formatClockTime } from '../utils/format';
-import { WordDocIcon } from './VodBrandMarks';
+import { SlideDeckIcon } from './VodBrandMarks';
 
 interface AttachmentPopoverProps {
   isOpen: boolean;
-  files: DocxAttachment[];
+  files: SlideAttachment[];
   isUploading: boolean;
   uploadError: string | null;
   onClose: () => void;
   onTriggerUpload: () => void;
-  onSelectFileToAttach: (file: DocxAttachment) => void;
-  onPreviewFile: (file: DocxAttachment) => void;
+  onCreateNewDeck: () => void;
+  onSelectFileToAttach: (file: SlideAttachment) => void;
+  onPreviewFile: (file: SlideAttachment) => void;
 }
 
 export function AttachmentPopover({
@@ -22,6 +23,7 @@ export function AttachmentPopover({
   uploadError,
   onClose,
   onTriggerUpload,
+  onCreateNewDeck,
   onSelectFileToAttach,
   onPreviewFile,
 }: AttachmentPopoverProps) {
@@ -57,30 +59,43 @@ export function AttachmentPopover({
     <div
       ref={popoverRef}
       role="dialog"
-      aria-label="Recent attachments and upload"
-      className="absolute bottom-full left-0 mb-2 w-80 sm:w-96 rounded-xl border border-[#D9E1EF] bg-white shadow-[0_12px_32px_rgba(46,34,82,0.14)] z-30 overflow-hidden"
+      aria-label="Recent presentations and upload"
+      className="absolute bottom-full left-0 mb-2 w-[min(calc(100vw-2rem),24rem)] rounded-xl border border-[#E7DFD6] bg-white shadow-[0_12px_32px_rgba(46,34,82,0.14)] z-30 overflow-hidden"
     >
-      {/* Upload Action Header */}
-      <div className="px-3.5 py-2.5 border-b border-[#D9E1EF] flex items-center justify-between gap-2 bg-[#F4F6FB]">
-        <button
-          type="button"
-          disabled={isUploading}
-          onClick={onTriggerUpload}
-          className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#185ABD] hover:bg-[#103F91] text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[#185ABD]"
-        >
-          {isUploading ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : (
-            <Upload className="w-3.5 h-3.5" />
-          )}
-          <span>{isUploading ? 'Uploading...' : 'Upload .docx'}</span>
-        </button>
+      <div className="px-3.5 py-2.5 border-b border-[#E7DFD6] flex items-center justify-between gap-2 bg-[#FAF8F6]">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={isUploading}
+            onClick={onTriggerUpload}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#EA580C] hover:bg-[#C2410C] text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[#EA580C]"
+          >
+            {isUploading ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Upload className="w-3.5 h-3.5" />
+            )}
+            <span>{isUploading ? 'Uploading...' : 'Upload .pptx'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onCreateNewDeck();
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#FFF3E8] text-[#2E2252] hover:text-[#C2410C] border border-[#D6C9BA] text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5 text-[#EA580C]" />
+            <span>New Deck</span>
+          </button>
+        </div>
 
         <button
           type="button"
           onClick={onClose}
           aria-label="Close attachments menu"
-          className="p-1.5 rounded-lg text-[#585470] hover:text-[#2E2252] hover:bg-[#D9E1EF]/60 cursor-pointer"
+          className="p-1.5 rounded-lg text-[#5C5368] hover:text-[#2E2252] hover:bg-[#E7DFD6]/60 cursor-pointer"
         >
           <X className="w-3.5 h-3.5" />
         </button>
@@ -92,23 +107,22 @@ export function AttachmentPopover({
         </div>
       )}
 
-      {/* Categorized Recent Files List */}
       <div className="max-h-72 overflow-y-auto p-2.5 space-y-3">
         {groups.length === 0 ? (
-          <div className="py-6 text-center text-xs text-[#585470]">
-            No documents yet. Upload a .docx file to begin.
+          <div className="py-6 text-center text-xs text-[#5C5368]">
+            No presentations yet. Upload a .pptx deck to begin.
           </div>
         ) : (
           groups.map((group) => (
             <div key={group.label}>
-              <div className="px-2 pb-1 text-[11px] font-semibold text-[#585470]">
+              <div className="px-2 pb-1 text-[11px] font-semibold text-[#5C5368]">
                 {group.label}
               </div>
               <div className="space-y-1">
                 {group.files.map((file) => (
                   <div
                     key={file.id}
-                    className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[#E8F0FC]/60 transition-colors"
+                    className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[#FFF3E8]/70 transition-colors"
                   >
                     <button
                       type="button"
@@ -118,13 +132,13 @@ export function AttachmentPopover({
                       }}
                       className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer"
                     >
-                      <WordDocIcon className="w-8 h-8 shrink-0" />
+                      <SlideDeckIcon className="w-8 h-8 shrink-0" />
                       <div className="min-w-0">
                         <div className="text-xs font-semibold text-[#1E1935] truncate">
                           {file.filename}
                         </div>
-                        <div className="text-[11px] text-[#585470] font-mono-tabular truncate">
-                          {formatBytes(file.sizeBytes)} · {formatClockTime(file.updatedAt)}
+                        <div className="text-[11px] text-[#5C5368] font-mono-tabular truncate">
+                          {file.slideCount} slides · {formatBytes(file.sizeBytes)} · {formatClockTime(file.updatedAt)}
                         </div>
                       </div>
                     </button>
@@ -136,7 +150,7 @@ export function AttachmentPopover({
                         onClose();
                       }}
                       aria-label={`Preview ${file.filename}`}
-                      className="p-1.5 rounded-lg text-[#585470] hover:text-[#185ABD] hover:bg-white cursor-pointer shrink-0"
+                      className="p-1.5 rounded-lg text-[#5C5368] hover:text-[#EA580C] hover:bg-white cursor-pointer shrink-0"
                     >
                       <Eye className="w-3.5 h-3.5" />
                     </button>

@@ -1,13 +1,13 @@
 import type {
   ChatMessage,
   ChatSession,
-  DocxAttachment,
-  DocxInspection,
+  PptxInspection,
+  SlideAttachment,
   WorkspaceSnapshot,
 } from '../types/vod';
 import { enqueueSyncOp, type PendingSyncOp } from './syncMerge';
 
-const DB_NAME = 'vod_word_local_v1';
+const DB_NAME = 'vod_slide_local_v1';
 const DB_VERSION = 1;
 
 const STORE_META = 'meta';
@@ -25,7 +25,7 @@ export interface LocalWorkspaceMeta extends WorkspaceSnapshot {
 export interface LocalFileBlobRecord {
   fileId: string;
   buffer: ArrayBuffer;
-  inspection?: DocxInspection;
+  inspection?: PptxInspection;
   updatedAt: string;
 }
 
@@ -124,7 +124,7 @@ export async function loadLocalMeta(): Promise<LocalWorkspaceMeta | null> {
 
 export async function saveLocalMeta(meta: {
   sessions: ChatSession[];
-  files: DocxAttachment[];
+  files: SlideAttachment[];
   activeSessionId?: string;
 }): Promise<void> {
   const record: LocalWorkspaceMeta = {
@@ -179,17 +179,45 @@ export async function loadLocalFileBlob(fileId: string): Promise<LocalFileBlobRe
   return memoryBlobs.get(fileId) || null;
 }
 
+function hasZipSignature(buffer: ArrayBuffer | undefined): boolean {
+  if (!buffer || buffer.byteLength < 22) return false;
+  const view = new Uint8Array(buffer);
+  return view[0] === 0x50 && view[1] === 0x4b;
+}
+
 export async function saveLocalFileBlob(
   fileId: string,
   buffer: ArrayBuffer,
-  inspection?: DocxInspection,
+  inspection?: PptxInspection,
+): Promise<void> {
+  if (!fileId) return;
+  const existing = await loadLocalFileBlob(fileId);
+  const resolvedBuffer =
+    hasZipSignature(buffer)
+      ? buffer
+      : existing?.buffer && hasZipSignature(existing.buffer)
+        ? existing.buffer
+        : buffer;
+  const record: LocalFileBlobRecord = {
+    fileId,
+    buffer: resolvedBuffer,
+    inspection: inspection ?? existing?.inspection,
+    updatedAt: new Date().toISOString(),
+  };
+  memoryBlobs.set(fileId, record);
+  await idbPut(STORE_BLOBS, record);
+}
+
+export async function saveLocalFileInspection(
+  fileId: string,
+  inspection: PptxInspection,
 ): Promise<void> {
   if (!fileId) return;
   const existing = await loadLocalFileBlob(fileId);
   const record: LocalFileBlobRecord = {
     fileId,
-    buffer,
-    inspection: inspection ?? existing?.inspection,
+    buffer: existing?.buffer ?? new ArrayBuffer(0),
+    inspection,
     updatedAt: new Date().toISOString(),
   };
   memoryBlobs.set(fileId, record);
@@ -199,15 +227,21 @@ export async function saveLocalFileBlob(
 export async function prefetchFileToLocalCache(fileId: string): Promise<void> {
   if (!fileId) return;
   const existing = await loadLocalFileBlob(fileId);
-  if (existing?.buffer && existing.inspection) return;
+  if (hasZipSignature(existing?.buffer) && existing?.inspection) return;
   try {
     const [binRes, inspectRes] = await Promise.all([
-      fetch(`/api/files/${encodeURIComponent(fileId)}/download?inline=1`),
-      fetch(`/api/files/${encodeURIComponent(fileId)}/inspect`),
+      fetch(`/api/files/${encodeURIComponent(fileId)}/download?inline=1`, { cache: 'no-store' }),
+      existing?.inspection
+        ? Promise.resolve(null)
+        : fetch(`/api/files/${encodeURIComponent(fileId)}/inspect`),
     ]);
     if (!binRes.ok) return;
     const buffer = await binRes.arrayBuffer();
-    const inspection = inspectRes.ok ? ((await inspectRes.json()) as DocxInspection) : undefined;
+    if (!hasZipSignature(buffer)) return;
+    const inspection =
+      inspectRes && inspectRes.ok
+        ? ((await inspectRes.json()) as PptxInspection)
+        : existing?.inspection;
     await saveLocalFileBlob(fileId, buffer, inspection);
   } catch {
     // Background prefetch failures are non-fatal

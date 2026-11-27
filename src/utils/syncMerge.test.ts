@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { ChatMessage, ChatSession, DocxAttachment, WorkspaceSnapshot } from '../types/vod';
+import type { ChatMessage, ChatSession, SlideAttachment, WorkspaceSnapshot } from '../types/vod';
 import {
   enqueueSyncOp,
   mergeSessionMessages,
@@ -19,18 +19,18 @@ function makeSession(id: string, updatedAt: string, messageCount = 0): ChatSessi
   };
 }
 
-function makeFile(id: string, sessionId: string, updatedAt: string): DocxAttachment {
+function makeFile(id: string, sessionId: string, updatedAt: string): SlideAttachment {
   return {
     id,
     sessionId,
-    filename: `${id}.docx`,
+    filename: `${id}.pptx`,
     title: id,
     sizeBytes: 512,
     createdAt: updatedAt,
     updatedAt,
     version: 1,
     summary: '',
-    pageCountEstimate: 1,
+    slideCount: 3,
     wordCount: 25,
     source: 'generated',
   };

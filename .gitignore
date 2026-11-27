@@ -6,7 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
-data/
-.playwright-cli/
 .aistudio/
+data/
+.vod-data/
+.playwright-cli/
 public/assets/aistudio/

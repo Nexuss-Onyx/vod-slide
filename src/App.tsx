@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AllFilesModal } from './components/AllFilesModal';
 import { ChatPane } from './components/ChatPane';
-import { DocxViewerPane } from './components/DocxViewerPane';
+import { CreateDeckModal } from './components/CreateDeckModal';
 import { SessionSidebar } from './components/SessionSidebar';
+import { SlideViewerPane } from './components/SlideViewerPane';
 import { TopBar } from './components/TopBar';
 import type {
   AgentToolStep,
   ChatMessage,
   ChatSession,
-  DocxAttachment,
+  PptxInspection,
+  SlideAttachment,
   WorkspaceSnapshot,
 } from './types/vod';
 import {
@@ -20,26 +22,29 @@ import {
   loadPendingSyncOps,
   prefetchFileToLocalCache,
   recordSyncOp,
+  saveLocalFileBlob,
+  saveLocalFileInspection,
   saveLocalMeta,
   saveLocalSessionMessages,
 } from './utils/localWorkspaceDb';
 import { mergeSessionMessages, mergeWorkspaceSnapshots } from './utils/syncMerge';
 
-const SESSION_STORAGE_KEY = 'vod_word_active_session';
+const SESSION_STORAGE_KEY = 'vod_slide_active_session';
 
 export default function App() {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
-  const [allFiles, setAllFiles] = useState<DocxAttachment[]>([]);
+  const [allFiles, setAllFiles] = useState<SlideAttachment[]>([]);
 
   const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [sessionFiles, setSessionFiles] = useState<DocxAttachment[]>([]);
+  const [sessionFiles, setSessionFiles] = useState<SlideAttachment[]>([]);
 
-  const [viewerFile, setViewerFile] = useState<DocxAttachment | null>(null);
-  const [pendingFileAttachment, setPendingFileAttachment] = useState<DocxAttachment | null>(null);
+  const [viewerFile, setViewerFile] = useState<SlideAttachment | null>(null);
+  const [pendingFileAttachment, setPendingFileAttachment] = useState<SlideAttachment | null>(null);
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isAllFilesOpen, setIsAllFilesOpen] = useState(false);
+  const [isCreateDeckOpen, setIsCreateDeckOpen] = useState(false);
   const [isInitializing, setIsInitializing] = useState(true);
 
   // Real-time SSE streaming state
@@ -54,6 +59,8 @@ export default function App() {
   sessionsRef.current = sessions;
   const allFilesRef = useRef(allFiles);
   allFilesRef.current = allFiles;
+  const viewerFileRef = useRef(viewerFile);
+  viewerFileRef.current = viewerFile;
 
   const syncSessionDetailFromCloud = useCallback(async (sessionId: string) => {
     if (!sessionId) return;
@@ -63,7 +70,7 @@ export default function App() {
       const data = (await res.json()) as {
         session: ChatSession;
         messages: ChatMessage[];
-        files: DocxAttachment[];
+        files: SlideAttachment[];
       };
 
       const localMsgs = (await loadLocalSessionMessages(sessionId)) || [];
@@ -73,6 +80,14 @@ export default function App() {
       if (activeSessionRef.current === sessionId) {
         setMessages(merged);
         setSessionFiles(data.files);
+        if (
+          !viewerFileRef.current &&
+          data.files.length > 0 &&
+          typeof window !== 'undefined' &&
+          window.innerWidth >= 1024
+        ) {
+          setViewerFile(data.files[0]);
+        }
       }
 
       // Warm local blob cache in background for recent session attachments
@@ -85,7 +100,7 @@ export default function App() {
   }, []);
 
   const loadSessionLocalFirst = useCallback(
-    async (sessionId: string, filesSource?: DocxAttachment[]) => {
+    async (sessionId: string, filesSource?: SlideAttachment[]) => {
       if (!sessionId) return;
       const localMsgs = await loadLocalSessionMessages(sessionId);
       const sourceFiles = filesSource ?? allFilesRef.current;
@@ -257,6 +272,8 @@ export default function App() {
   const handleSelectSession = async (sessionId: string) => {
     setActiveSessionId(sessionId);
     setPendingFileAttachment(null);
+    setViewerFile(null);
+    viewerFileRef.current = null;
     setIsSidebarOpen(false);
     void saveLocalMeta({
       sessions: sessionsRef.current,
@@ -448,12 +465,35 @@ export default function App() {
     });
   };
 
+  const handleFileUpdated = useCallback(
+    (nextFile: SlideAttachment, nextInspection: PptxInspection) => {
+      setViewerFile(nextFile);
+      viewerFileRef.current = nextFile;
+
+      const nextAllFiles = [
+        nextFile,
+        ...allFilesRef.current.filter((f) => f.id !== nextFile.id),
+      ];
+      setAllFiles(nextAllFiles);
+      setSessionFiles((prev) => [nextFile, ...prev.filter((f) => f.id !== nextFile.id)]);
+
+      void saveLocalFileInspection(nextFile.id, nextInspection);
+      void prefetchFileToLocalCache(nextFile.id);
+      void saveLocalMeta({
+        sessions: sessionsRef.current,
+        files: nextAllFiles,
+        activeSessionId: activeSessionRef.current,
+      });
+    },
+    [],
+  );
+
   const activeSession = sessions.find((s) => s.id === activeSessionId);
 
   return (
     <div
-      data-vod-app="word"
-      className="h-screen w-screen overflow-hidden flex flex-col bg-[#F4F6FB] text-[#1E1935]"
+      data-vod-app="slide"
+      className="h-[100dvh] w-full overflow-hidden flex flex-col bg-[#FAF8F6] text-[#1E1935]"
     >
       <TopBar
         onToggleSidebar={() => setIsSidebarOpen((v) => !v)}
@@ -472,44 +512,53 @@ export default function App() {
         />
 
         <div className="flex-1 flex min-w-0 min-h-0 overflow-hidden">
-          <ChatPane
-            sessionId={activeSessionId}
-            messages={messages}
-            allFiles={allFiles}
-            activeFileId={viewerFile?.id ?? null}
-            isStreaming={isStreaming}
-            liveThoughtText={liveThoughtText}
-            liveSteps={liveSteps}
-            liveText={liveText}
-            pendingFileAttachment={pendingFileAttachment}
-            onClearPendingFile={() => setPendingFileAttachment(null)}
-            onSelectPendingFile={(file) => setPendingFileAttachment(file)}
-            onAttachUploadedFile={(file) => {
-              setPendingFileAttachment(file);
-              const nextSessionFiles = [file, ...sessionFiles];
-              const nextAllFiles = [file, ...allFiles];
-              setSessionFiles(nextSessionFiles);
-              setAllFiles(nextAllFiles);
-              void saveLocalMeta({
-                sessions: sessionsRef.current,
-                files: nextAllFiles,
-                activeSessionId,
-              });
-            }}
-            onSendMessage={handleSendMessage}
-            onRegenerateMessage={handleRegenerateMessage}
-            onOpenFile={(file) => setViewerFile(file)}
-            onViewAllFiles={() => setIsAllFilesOpen(true)}
-          />
+          <div className={`${viewerFile ? 'hidden lg:flex' : 'flex'} flex-1 min-w-0 min-h-0`}>
+            <ChatPane
+              sessionId={activeSessionId}
+              messages={messages}
+              allFiles={allFiles}
+              activeFileId={viewerFile?.id ?? null}
+              isStreaming={isStreaming}
+              liveThoughtText={liveThoughtText}
+              liveSteps={liveSteps}
+              liveText={liveText}
+              pendingFileAttachment={pendingFileAttachment}
+              onClearPendingFile={() => setPendingFileAttachment(null)}
+              onSelectPendingFile={(file) => setPendingFileAttachment(file)}
+              onAttachUploadedFile={(file) => {
+                setPendingFileAttachment(file);
+                const nextSessionFiles = [file, ...sessionFiles];
+                const nextAllFiles = [file, ...allFiles];
+                setSessionFiles(nextSessionFiles);
+                setAllFiles(nextAllFiles);
+                void saveLocalMeta({
+                  sessions: sessionsRef.current,
+                  files: nextAllFiles,
+                  activeSessionId,
+                });
+              }}
+              onSendMessage={handleSendMessage}
+              onRegenerateMessage={handleRegenerateMessage}
+              onOpenFile={(file) => setViewerFile(file)}
+              onViewAllFiles={() => setIsAllFilesOpen(true)}
+              onCreateNewDeck={() => setIsCreateDeckOpen(true)}
+            />
+          </div>
 
           {viewerFile && (
-            <DocxViewerPane
+            <SlideViewerPane
               file={viewerFile}
               onClose={() => setViewerFile(null)}
               onAskToEdit={(file) => {
                 setPendingFileAttachment(file);
-                document.getElementById('vod-chat-input')?.focus();
+                if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+                  setViewerFile(null);
+                }
+                setTimeout(() => {
+                  document.getElementById('vod-chat-input')?.focus();
+                }, 40);
               }}
+              onFileUpdated={handleFileUpdated}
             />
           )}
         </div>
@@ -521,6 +570,17 @@ export default function App() {
         files={sessionFiles.length > 0 ? sessionFiles : allFiles}
         onClose={() => setIsAllFilesOpen(false)}
         onOpenFile={(file) => setViewerFile(file)}
+        onCreateNewDeck={() => setIsCreateDeckOpen(true)}
+      />
+
+      <CreateDeckModal
+        isOpen={isCreateDeckOpen}
+        sessionId={activeSessionId || 'session_q4_deck'}
+        onClose={() => setIsCreateDeckOpen(false)}
+        onCreated={(createdFile, createdInspection) => {
+          handleFileUpdated(createdFile, createdInspection);
+          void syncWorkspaceWithCloud();
+        }}
       />
     </div>
   );

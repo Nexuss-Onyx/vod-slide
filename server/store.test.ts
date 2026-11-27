@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WorkspaceStore } from './store';
+import { WorkspaceStore } from './store.ts';
 
-test('WorkspaceStore persists partitioned index, per-session messages, and docx files cleanly across reloads', async () => {
+test('WorkspaceStore persists partitioned index, per-session messages, and pptx files cleanly across reloads', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vod-store-test-'));
   try {
     const store1 = new WorkspaceStore(tmpDir);
@@ -21,18 +21,18 @@ test('WorkspaceStore persists partitioned index, per-session messages, and docx 
       id: 'msg_test_1',
       sessionId: created.id,
       role: 'user',
-      content: 'Draft board summary',
+      content: 'Draft board presentation',
     });
 
-    const sampleBuffer = Buffer.from('PK\x03\x04dummy-docx-content');
-    const savedFile = store1.saveDocxFile({
+    const sampleBuffer = Buffer.from('PK\x03\x04dummy-pptx-content');
+    const savedFile = store1.savePptxFile({
       sessionId: created.id,
-      filename: 'Board Summary.docx',
+      filename: 'Board Summary.pptx',
       title: 'Board Summary',
       buffer: sampleBuffer,
-      summary: 'Test file',
+      summary: 'Test deck',
+      slideCount: 6,
       wordCount: 120,
-      pageCountEstimate: 1,
       source: 'generated',
     });
 
@@ -40,7 +40,7 @@ test('WorkspaceStore persists partitioned index, per-session messages, and docx 
 
     assert.equal(fs.existsSync(path.join(tmpDir, 'index.json')), true);
     assert.equal(fs.existsSync(path.join(tmpDir, 'sessions', 'session_custom_1.json')), true);
-    assert.equal(fs.existsSync(path.join(tmpDir, 'files', `${savedFile.id}.docx`)), true);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'files', `${savedFile.id}.pptx`)), true);
 
     // Compact JSON check (not pretty-printed with newlines)
     const indexRaw = fs.readFileSync(path.join(tmpDir, 'index.json'), 'utf8');
@@ -54,7 +54,7 @@ test('WorkspaceStore persists partitioned index, per-session messages, and docx 
     assert.ok(loadedSession);
     assert.equal(loadedSession.title, 'Quarterly Board Deck');
     assert.equal(store2.getSessionMessages('session_custom_1').length, 1);
-    assert.equal(store2.getSessionMessages('session_custom_1')[0].content, 'Draft board summary');
+    assert.equal(store2.getSessionMessages('session_custom_1')[0].content, 'Draft board presentation');
 
     const loadedBuffer = await store2.getFileBufferAsync(savedFile.id);
     assert.deepEqual(loadedBuffer, sampleBuffer);
@@ -75,7 +75,7 @@ test('WorkspaceStore migrates legacy workspace.json into partitioned storage', a
       sessions: [
         {
           id: 'session_legacy_1',
-          title: 'Legacy Brief',
+          title: 'Legacy Deck',
           createdAt: '2026-11-20T10:00:00.000Z',
           updatedAt: '2026-11-20T10:05:00.000Z',
           messageCount: 1,

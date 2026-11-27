@@ -1,6 +1,6 @@
-export type DocxViewerMode = 'document' | 'structure' | 'xml';
+export type SlideViewerMode = 'slides' | 'structure' | 'xml';
 
-export interface DocxAttachment {
+export interface SlideAttachment {
   id: string;
   sessionId: string;
   filename: string;
@@ -10,7 +10,7 @@ export interface DocxAttachment {
   updatedAt: string;
   version: number;
   summary: string;
-  pageCountEstimate: number;
+  slideCount: number;
   wordCount: number;
   source: 'generated' | 'uploaded' | 'edited';
 }
@@ -32,7 +32,7 @@ export interface ChatMessage {
   createdAt: string;
   thoughtText?: string;
   toolSteps?: AgentToolStep[];
-  attachments?: DocxAttachment[];
+  attachments?: SlideAttachment[];
   error?: string;
 }
 
@@ -45,44 +45,130 @@ export interface ChatSession {
   fileCount: number;
 }
 
-export interface DocxComment {
+export interface SlideComment {
   id: string;
+  slideIndex: number;
   author: string;
   date: string;
   text: string;
 }
 
-export interface DocxTrackedChange {
-  id: string;
-  type: 'insertion' | 'deletion';
-  author: string;
-  date: string;
+export interface SlideTextParagraph {
   text: string;
+  bold?: boolean;
+  italic?: boolean;
+  fontSizePt?: number;
+  color?: string;
+  align?: 'left' | 'center' | 'right';
+  bullet?: boolean;
 }
 
-export interface DocxOutlineItem {
-  level: number;
+export interface SlideTableCell {
   text: string;
+  fillColor?: string;
+  textColor?: string;
+  bold?: boolean;
+  align?: 'left' | 'center' | 'right';
 }
 
-export interface DocxInspection {
-  file: DocxAttachment;
+export interface SlideChartSeries {
+  name: string;
+  values: number[];
+  color?: string;
+}
+
+export type SlideElement =
+  | {
+      kind: 'shape';
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      shapeType: 'rect' | 'roundRect' | 'ellipse' | 'line';
+      fillColor?: string;
+      fillOpacity?: number;
+      lineColor?: string;
+      lineWidthPt?: number;
+      valign?: 'top' | 'middle' | 'bottom';
+      paragraphs: SlideTextParagraph[];
+    }
+  | {
+      kind: 'table';
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      rows: SlideTableCell[][];
+    }
+  | {
+      kind: 'chart';
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      chartType: 'bar' | 'col' | 'line' | 'pie' | 'doughnut';
+      title?: string;
+      categories: string[];
+      series: SlideChartSeries[];
+    }
+  | {
+      kind: 'image';
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      dataUrl: string;
+      alt?: string;
+    };
+
+export interface ParsedSlide {
+  index: number;
+  partName: string;
+  title: string;
+  backgroundColor: string;
+  elements: SlideElement[];
+  notes: string;
   wordCount: number;
-  paragraphCount: number;
+  xml: string;
+}
+
+export interface PptxThemePalette {
+  name: string;
+  colors: Record<string, string>;
+}
+
+export interface PptxInspection {
+  file: SlideAttachment;
+  slideWidthIn: number;
+  slideHeightIn: number;
+  slideCount: number;
+  wordCount: number;
   tableCount: number;
-  outline: DocxOutlineItem[];
+  chartCount: number;
+  theme: PptxThemePalette;
+  slides: ParsedSlide[];
+  comments: SlideComment[];
   plainText: string;
   markdownPreview: string;
-  comments: DocxComment[];
-  trackedChanges: DocxTrackedChange[];
-  documentXml: string;
+  presentationXml: string;
   validation: {
     valid: boolean;
     errors: string[];
   };
 }
 
+export interface PptxThemePreset {
+  id: string;
+  name: string;
+  primary: string;
+  secondary: string;
+  accent: string;
+  darkBg: string;
+  surface: string;
+}
+
 export interface WorkspaceSnapshot {
   sessions: ChatSession[];
-  files: DocxAttachment[];
+  files: SlideAttachment[];
 }
+

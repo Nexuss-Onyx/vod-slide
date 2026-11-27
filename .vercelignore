@@ -1,0 +1,8 @@
+node_modules
+dist
+data
+.vod-data
+.playwright-cli
+.env
+.env.local
+*.log

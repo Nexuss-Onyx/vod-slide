@@ -1,20 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { categorizeFilesByTime } from './format.ts';
-import type { DocxAttachment } from '../types/vod.ts';
+import type { SlideAttachment } from '../types/vod.ts';
 
-function makeFile(id: string, iso: string): DocxAttachment {
+function makeFile(id: string, iso: string): SlideAttachment {
   return {
     id,
     sessionId: 's1',
-    filename: `${id}.docx`,
+    filename: `${id}.pptx`,
     title: id,
     sizeBytes: 1024,
     createdAt: iso,
     updatedAt: iso,
     version: 1,
     summary: '',
-    pageCountEstimate: 1,
+    slideCount: 4,
     wordCount: 50,
     source: 'uploaded',
   };
