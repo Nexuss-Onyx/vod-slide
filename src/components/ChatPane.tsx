@@ -13,6 +13,7 @@ import {
   Plus,
   Presentation,
   RotateCcw,
+  Square,
   X,
 } from 'lucide-react';
 import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
@@ -45,6 +46,7 @@ interface ChatPaneProps {
   onSelectPendingFile: (file: SlideAttachment) => void;
   onAttachUploadedFile: (file: SlideAttachment) => void;
   onSendMessage: (prompt: string) => void;
+  onStopStreaming: () => void;
   onRegenerateMessage: (assistantMessageId: string) => void;
   onOpenFile: (file: SlideAttachment) => void;
   onViewAllFiles: () => void;
@@ -96,6 +98,7 @@ export function ChatPane({
   onSelectPendingFile,
   onAttachUploadedFile,
   onSendMessage,
+  onStopStreaming,
   onRegenerateMessage,
   onOpenFile,
   onViewAllFiles,
@@ -436,6 +439,10 @@ export function ChatPane({
                 {liveText ? (
                   <div className="text-[15px] leading-[1.65] text-[#1E1935] space-y-2.5 [&_p]:my-1.5 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_li]:my-1 [&_strong]:font-semibold">
                     <ReactMarkdown remarkPlugins={[remarkGfm]}>{liveText}</ReactMarkdown>
+                    <span
+                      aria-hidden="true"
+                      className="inline-block w-1.5 h-4 align-middle bg-[#EA580C] animate-pulse rounded-xs"
+                    />
                   </div>
                 ) : (
                   !liveThoughtText &&
@@ -531,18 +538,25 @@ export function ChatPane({
               className="flex-1 resize-none bg-transparent py-2 text-sm text-[#1E1935] placeholder:text-[#7A6F85] focus:outline-none max-h-36"
             />
 
-            <button
-              type="submit"
-              aria-label="Send message"
-              disabled={!input.trim() || isStreaming}
-              className="w-9 h-9 rounded-lg bg-[#EA580C] hover:bg-[#C2410C] disabled:bg-[#EFE9E2] disabled:text-[#A0968C] text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
-            >
-              {isStreaming ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
+            {isStreaming ? (
+              <button
+                type="button"
+                aria-label="Stop generating"
+                onClick={onStopStreaming}
+                className="w-9 h-9 rounded-lg bg-[#EA580C] hover:bg-[#C2410C] text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                aria-label="Send message"
+                disabled={!input.trim()}
+                className="w-9 h-9 rounded-lg bg-[#EA580C] hover:bg-[#C2410C] disabled:bg-[#EFE9E2] disabled:text-[#A0968C] text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              >
                 <ArrowUp className="w-4 h-4" />
-              )}
-            </button>
+              </button>
+            )}
           </div>
         </form>
       </div>

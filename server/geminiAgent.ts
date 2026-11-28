@@ -4,7 +4,6 @@ import {
   type FunctionDeclaration,
   GoogleGenAI,
   type Part,
-  ThinkingLevel,
   Type,
 } from '@google/genai';
 import type { AgentToolStep, SlideAttachment } from '../src/types/vod.ts';
@@ -19,8 +18,17 @@ import {
   type SlideSpecInput,
 } from './pptxEngine.ts';
 import { formatBytes } from './pptxUtils.ts';
+import {
+  buildThinkingConfigForModel,
+  classifyModelError,
+  extractErrorMessage,
+  ModelCooldownTracker,
+  type ModelSpec,
+} from './modelRouter.ts';
 import { workspaceStore } from './store.ts';
 import { buildVodSlideSystemPrompt } from './systemPrompt.ts';
+
+const modelCooldownTracker = new ModelCooldownTracker();
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -287,6 +295,138 @@ export interface AgentStreamEvent {
   payload: unknown;
 }
 
+interface StreamIterationResult {
+  model: ModelSpec;
+  collectedModelParts: Part[];
+  collectedFunctionCalls: FunctionCall[];
+  turnText: string;
+  thoughtDeltaText: string;
+}
+
+async function streamIterationWithFallback(params: {
+  ai: GoogleGenAI;
+  contents: Content[];
+  systemInstruction: string;
+  abortSignal?: AbortSignal;
+  onEvent: (ev: AgentStreamEvent) => void;
+}): Promise<StreamIterationResult> {
+  const candidates = modelCooldownTracker.getOrderedCandidates();
+  let lastError: unknown = null;
+
+  for (const candidate of candidates) {
+    if (params.abortSignal?.aborted) {
+      throw new Error("Request aborted by client.");
+    }
+
+    const baseThinkingConfig = buildThinkingConfigForModel(candidate);
+    const thinkingAttempts: Array<ReturnType<typeof buildThinkingConfigForModel>> =
+      baseThinkingConfig ? [baseThinkingConfig, undefined] : [undefined];
+
+    for (const thinkingConfig of thinkingAttempts) {
+      let emittedAnyChunk = false;
+      const collectedModelParts: Part[] = [];
+      const collectedFunctionCalls: FunctionCall[] = [];
+      let turnText = "";
+      let thoughtDeltaText = "";
+
+      try {
+        const stream = await params.ai.models.generateContentStream({
+          model: candidate.id,
+          contents: params.contents,
+          config: {
+            systemInstruction: params.systemInstruction,
+            ...(thinkingConfig ? { thinkingConfig } : {}),
+            tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
+            abortSignal: params.abortSignal,
+          },
+        });
+
+        for await (const chunk of stream) {
+          if (params.abortSignal?.aborted) {
+            break;
+          }
+          const candidateParts = chunk.candidates?.[0]?.content?.parts ?? [];
+          for (const part of candidateParts) {
+            // Preserve thoughtSignature and functionCall parts faithfully for multi-turn continuity
+            if (part.functionCall) {
+              emittedAnyChunk = true;
+              collectedFunctionCalls.push(part.functionCall);
+              collectedModelParts.push(part);
+            } else if (part.thought && part.text) {
+              emittedAnyChunk = true;
+              thoughtDeltaText += part.text;
+              params.onEvent({
+                type: "thought_delta",
+                payload: { delta: part.text },
+              });
+            } else if (part.text) {
+              emittedAnyChunk = true;
+              turnText += part.text;
+              params.onEvent({
+                type: "text_delta",
+                payload: { delta: part.text },
+              });
+              collectedModelParts.push(part);
+            } else if (part.thoughtSignature) {
+              collectedModelParts.push(part);
+            }
+          }
+        }
+
+        if (emittedAnyChunk || collectedModelParts.length > 0 || params.abortSignal?.aborted) {
+          modelCooldownTracker.clearCooldown(candidate.id);
+          return {
+            model: candidate,
+            collectedModelParts,
+            collectedFunctionCalls,
+            turnText,
+            thoughtDeltaText,
+          };
+        }
+
+        return {
+          model: candidate,
+          collectedModelParts,
+          collectedFunctionCalls,
+          turnText,
+          thoughtDeltaText,
+        };
+      } catch (err) {
+        if (params.abortSignal?.aborted) {
+          return {
+            model: candidate,
+            collectedModelParts,
+            collectedFunctionCalls,
+            turnText,
+            thoughtDeltaText,
+          };
+        }
+
+        if (emittedAnyChunk) {
+          throw err;
+        }
+
+        lastError = err;
+        const disposition = classifyModelError(err, Boolean(thinkingConfig));
+        if (disposition.action === "fail_immediately") {
+          throw new Error(disposition.reason);
+        }
+        if (disposition.action === "retry_without_thinking") {
+          continue;
+        }
+
+        modelCooldownTracker.markCooldown(candidate.id, disposition.cooldownMs);
+        break;
+      }
+    }
+  }
+
+  throw new Error(
+    `All configured Gemini models failed. Last error: ${extractErrorMessage(lastError)}`,
+  );
+}
+
+
 const VALID_THEME_PRESETS = new Set<PptxThemePresetName>([
   'solar_amber',
   'midnight_executive',
@@ -300,6 +440,7 @@ export async function runAutonomousSlideAgent(params: {
   sessionId: string;
   userPrompt: string;
   attachedFileId?: string;
+  abortSignal?: AbortSignal;
   onEvent: (ev: AgentStreamEvent) => void;
 }): Promise<{
   assistantText: string;
@@ -345,59 +486,37 @@ export async function runAutonomousSlideAgent(params: {
   const toolSteps: AgentToolStep[] = [];
   const producedAttachments: SlideAttachment[] = [];
   let accumulatedThoughts = '';
-  let finalAssistantText = '';
+  let accumulatedAssistantText = '';
 
   const maxIterations = 10;
 
   for (let iteration = 0; iteration < maxIterations; iteration++) {
-    const stream = await ai.models.generateContentStream({
-      model: 'gemini-4-hydrogen',
+    if (params.abortSignal?.aborted) break;
+
+    const iterationResult = await streamIterationWithFallback({
+      ai,
       contents,
-      config: {
-        systemInstruction,
-        thinkingConfig: {
-          thinkingLevel: ThinkingLevel.HIGH,
-          includeThoughts: true,
-        },
-        tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-      },
+      systemInstruction,
+      abortSignal: params.abortSignal,
+      onEvent: params.onEvent,
     });
 
-    const collectedModelParts: Part[] = [];
-    const collectedFunctionCalls: FunctionCall[] = [];
-    let turnText = '';
-
-    for await (const chunk of stream) {
-      const candidateParts = chunk.candidates?.[0]?.content?.parts ?? [];
-      for (const part of candidateParts) {
-        if (part.functionCall) {
-          collectedFunctionCalls.push(part.functionCall);
-          collectedModelParts.push(part);
-        } else if (part.thought && part.text) {
-          accumulatedThoughts += part.text;
-          params.onEvent({
-            type: 'thought_delta',
-            payload: { delta: part.text },
-          });
-        } else if (part.text) {
-          turnText += part.text;
-          params.onEvent({
-            type: 'text_delta',
-            payload: { delta: part.text },
-          });
-          collectedModelParts.push(part);
-        } else if (part.thoughtSignature) {
-          collectedModelParts.push(part);
-        }
-      }
+    accumulatedThoughts += iterationResult.thoughtDeltaText;
+    if (iterationResult.turnText) {
+      accumulatedAssistantText += iterationResult.turnText;
     }
 
+    const collectedModelParts = iterationResult.collectedModelParts;
     if (collectedModelParts.length > 0) {
       contents.push({ role: 'model', parts: collectedModelParts });
     }
 
+    if (params.abortSignal?.aborted) {
+      break;
+    }
+
+    const collectedFunctionCalls = iterationResult.collectedFunctionCalls;
     if (collectedFunctionCalls.length === 0) {
-      finalAssistantText = turnText.trim();
       break;
     }
 
@@ -644,12 +763,11 @@ export async function runAutonomousSlideAgent(params: {
     });
   }
 
-  if (!finalAssistantText) {
-    finalAssistantText =
-      producedAttachments.length > 0
-        ? `Ready: **${producedAttachments.map((f) => f.filename).join(', ')}**.`
-        : 'Completed.';
-  }
+  const finalAssistantText =
+    accumulatedAssistantText.trim() ||
+    (producedAttachments.length > 0
+      ? `Ready: **${producedAttachments.map((f) => f.filename).join(', ')}**.`
+      : 'Completed.');
 
   return {
     assistantText: finalAssistantText,
